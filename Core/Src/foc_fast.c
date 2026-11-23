@@ -29,21 +29,17 @@
 #include "adc.h"
 #include "tim.h"
 #include "spi.h"
+#include "AS5147P.h"
 
 #define FOC_HALF_ARR            (FOC_TIM_ARR / 2)
 #define FOC_OFFSET_CAL_SHIFT    11u                    /* 2048 samples, ~100 ms */
 #define FOC_PI_ERR_LIMIT        4096                   /* counts, keeps the Q12 products in int32 */
 #define FOC_PI_GAIN_MAX         (1 << 18)              /* Q12, 64 mV/count */
 
-/* AS5147P: read ANGLECOM (0x3FFF) with the read bit and even parity = 0xFFFF */
-#define ENC_CMD_READ_ANGLECOM   0xFFFFu
-#define ENC_ERROR_FLAG          0x4000u
+/* AS5147P answers still in the pipeline from init-time commands: ignore them. */
 #define ENC_SKIP_FRAMES         2u
-#define ENC_SPI_TIMEOUT_LOOPS   200u
+#define ENC                     (&AS5147P_handle_1)
 
-#define ENC_CS_PORT             CS1_GPIO_Port
-#define ENC_CS_PIN              CS1_Pin
-#define SPI_DR16                (*(volatile uint16_t *)&SPI1->DR)
 
 #if FOC_VBUS_SENSE_ENABLE
 #define FOC_ADC_NCH             4u
@@ -295,26 +291,26 @@ static inline void foc_output_neutral(void)
  * peak, and must finish before the next peak (2*ARR ticks, ~50 us).
  *
  * Order of work, chosen so the SPI frame overlaps with computation:
- *  1. Pull the encoder CS low.
+ *  1. Start the encoder frame (AS5147P_FastStart: CS low, READ ANGLECOM).
+ *     It shifts out in ~2.7 us while steps 2-3 run.
  *  2. Read the three ADC results the DMA just wrote.
  *     - OFFSET_CAL mode: add them to running sums; after 2048 samples
  *       (~100 ms) store the averages as zero-current offsets and go to OFF.
  *     - Otherwise: subtract offsets, apply FOC_CURRENT_SIGN, and replace the
  *       unreliable phase (see foc_output) with minus the sum of the other two
  *       (Kirchhoff: ia + ib + ic = 0).
- *  3. Start the 16-bit SPI frame (READ ANGLECOM). It shifts out in ~2.7 us
- *     while the overcurrent check runs.
- *  4. Overcurrent check: any phase beyond oc_trip_counts trips the bridge.
- *  5. Wait for the SPI answer and raise CS. The AS5147P answers each frame
- *     with the data requested by the previous frame, so this is the angle
- *     from one period ago (compensated by theta_adv_*).
- *  6. Check the answer (even parity, error flag clear). If it is valid, add
+ *  3. Overcurrent check: any phase beyond oc_trip_counts trips the bridge.
+ *  4. AS5147P_FastFinish: wait for the answer (bounded), raise CS, check
+ *     parity and the error flag. The AS5147P answers each frame with the
+ *     data requested by the previous frame, so this is the angle from one
+ *     period ago (compensated by theta_adv_*).
+ *  5. If the answer is valid, add
  *     the wrapped 14-bit difference to the multi-turn counter pos_raw. If it
  *     is bad, keep the last angle; several bad frames in a row trip ENCODER.
- *  7. Electrical angle = mechanical angle * 4 (14 -> 16 bit) * pole pairs
+ *  6. Electrical angle = mechanical angle * 4 (14 -> 16 bit) * pole pairs
  *     - offset. uint16 overflow does the modulo 2*pi for free. Calibration
  *     can override the angle instead.
- *  8. VOLTAGE / CURRENT mode:
+ *  7. VOLTAGE / CURRENT mode:
  *     - Clarke + Park: phase currents -> (id, iq) in the rotor frame.
  *     - CURRENT: d/q PI regulators. The voltage vector is limited to vmax
  *       giving d priority: |vq| <= sqrt(vmax^2 - vd^2), and the q integrator
@@ -322,18 +318,18 @@ static inline void foc_output_neutral(void)
  *     - VOLTAGE: use vd_cmd / vq_cmd directly (calibration).
  *     - foc_output(): inverse transforms + SVPWM + CCR write.
  *     OFF mode: 50 % on all phases.
- *  9. Every FOC_SLOW_DIV steps, pend PendSV to run the slow loop after this
+ *  8. Every FOC_SLOW_DIV steps, pend PendSV to run the slow loop after this
  *     interrupt returns (it is the lowest priority, so it's preempted by
  *     this function, never the other way round).
- * 10. Timing diagnostics: where in the PWM period we finished, and whether
+ *  9. Timing diagnostics: where in the PWM period we finished, and whether
  *     the next DMA transfer already completed (overrun).
  */
 static void FocFast_Step(void)
 {
   FocFast_t *const f = &g_foc_fast;
 
-  /* Select the encoder now: the ADC work below covers the 350 ns CSn->CLK setup time. */
-  ENC_CS_PORT->BRR = ENC_CS_PIN;
+  /* Encoder: start the 16-bit frame now; it shifts out while the currents are processed. */
+  AS5147P_FastStart(ENC);
 
   const int32_t ra = s_adc[0];
   const int32_t rb = s_adc[1];
@@ -371,9 +367,6 @@ static void FocFast_Step(void)
     else                         { ic = -ia - ib; }
   }
 
-  /* Encoder: start the 16-bit frame; it shifts out while we do the checks below. */
-  SPI_DR16 = ENC_CMD_READ_ANGLECOM;
-
   f->ia = ia;
   f->ib = ib;
   f->ic = ic;
@@ -386,21 +379,15 @@ static void FocFast_Step(void)
   }
 
   /* Encoder: finish the frame. The answer is the angle requested by the previous frame. */
-  uint32_t guard = 0u;
-  while (((SPI1->SR & SPI_SR_RXNE) == 0u) && (++guard < ENC_SPI_TIMEOUT_LOOPS))
-  {
-  }
-  const uint8_t rx_ok = (SPI1->SR & SPI_SR_RXNE) != 0u;
-  const uint16_t rx = rx_ok ? SPI_DR16 : 0u;
-  ENC_CS_PORT->BSRR = ENC_CS_PIN;
+  uint16_t m = 0u;
+  const AS5147P_FastStatus_t enc_st = AS5147P_FastFinish(ENC, &m);
 
   if (s_enc_skip != 0u)
   {
     s_enc_skip--;   /* pipeline still holds answers to init-time commands */
   }
-  else if (rx_ok && foc_parity_even16(rx) && ((rx & ENC_ERROR_FLAG) == 0u))
+  else if (enc_st == AS5147P_FAST_OK)
   {
-    const uint16_t m = rx & 0x3FFFu;
     if (!f->enc_valid)
     {
       s_enc_prev = m;
@@ -563,7 +550,7 @@ uint8_t FocFast_DmaIrqHandler(void)
  *  4. ADC: rising-edge trigger, optional Vbus channel, self-calibration,
  *     circular DMA into s_adc. The half-transfer and overrun interrupts are
  *     turned off, since only transfer-complete is used.
- *  5. SPI1: enable it, empty the RX FIFO, CS high, and skip the first two
+ *  5. AS5147P_FastInit (enable SPI1, empty RX, CS high), and skip the first two
  *     encoder answers (they belong to commands sent by the HAL during init).
  *  6. Priorities: DMA (fast loop) highest, PendSV (slow loop) lowest.
  *  7. Generate an update event to load all preload registers, then start
@@ -637,13 +624,8 @@ void FocFast_Init(void)
   __HAL_DMA_DISABLE_IT(hadc.DMA_Handle, DMA_IT_HT);
   __HAL_ADC_DISABLE_IT(&hadc, ADC_IT_OVR);
 
-  /* SPI1 is driven by register access from here on (no HAL calls after this). */
-  SPI1->CR1 |= SPI_CR1_SPE;
-  while (SPI1->SR & SPI_SR_RXNE)
-  {
-    (void)SPI_DR16;
-  }
-  ENC_CS_PORT->BSRR = ENC_CS_PIN;
+  /* The encoder SPI belongs to the fast read from here on (no HAL calls after this). */
+  AS5147P_FastInit(ENC);
   s_enc_skip = ENC_SKIP_FRAMES;
 
   /* Fast loop at the top priority, slow loop (PendSV) at the bottom. */

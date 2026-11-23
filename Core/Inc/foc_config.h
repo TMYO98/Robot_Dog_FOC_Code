@@ -44,7 +44,7 @@
 #define FOC_CSA_GAIN              100.0f   /* INA241A4 / INA241B4: 100 V/V */
 
 /** +1 or -1. If calibration fails with FOC_CAL_ERR_CURRENT_SIGN, flip this. */
-#define FOC_CURRENT_SIGN          (+1)
+#define FOC_CURRENT_SIGN          (-1)     /* measured on the board: +1 failed the sign check */
 
 /** ADC counts per amp of phase current: 0.3 V/A -> ~372 counts/A, ~2.7 mA per count.
  *  Full scale is +/-1.65 V around the INA241 REF voltage: +/-5.5 A with REF at 1.65 V.
@@ -117,6 +117,10 @@
 #define FOC_CAL_SPEED_ELEC_REV_S  1.0f     /* electrical revolutions per second during sweeps */
 #define FOC_CAL_ELEC_REVS         2u       /* electrical revolutions per sweep */
 #define FOC_CAL_MAX_POLE_PAIRS    40u
+/** 1: calibration detects the pole-pair count from the first sweep.
+ *  0: use FOC_POLE_PAIRS_DEFAULT; the sweep only gives the direction and must
+ *     travel 50..150 % of the expected distance. */
+#define FOC_CAL_DETECT_POLE_PAIRS 0
 
 /* ------------------------------------------------------------------------- */
 /* CAN (MIT mini-cheetah style protocol, 1 Mbit/s)                            */
@@ -143,11 +147,43 @@
 #define FOC_T_MAX                 (0.02f)
 
 /* ------------------------------------------------------------------------- */
+/* Standalone demo (no CAN master needed)                                    */
+/* ------------------------------------------------------------------------- */
+
+/** 1: at every boot, calibrate, then run position control back and forth
+ *  forever: FOC_DEMO_TURNS one way, pause, the same turns back, pause, repeat.
+ *  It swings between where the rotor sits after calibration and
+ *  FOC_DEMO_TURNS away from it.
+ *  The demo stops (bridge off) on any fault or a CAN "exit motor mode" and
+ *  doesn't restart until the next boot.
+ *  Set to 0 for normal CAN-controlled operation. */
+#define FOC_DEMO_ENABLE           1
+#define FOC_DEMO_TURNS            10.0f    /* motor turns per leg */
+#define FOC_DEMO_SPEED_TURNS_S    2.0f     /* travel speed (turns per second) */
+#define FOC_DEMO_PAUSE_MS         500u     /* stop at each end */
+/** Direction of the first leg: -1 or +1. Flip if "left" comes out as right. */
+#define FOC_DEMO_FIRST_DIR        (-1)
+/** Position-loop gains (Nm/rad, Nm*s/rad). Max torque is only ~0.014 Nm, so these are small. */
+#define FOC_DEMO_KP               0.02f
+#define FOC_DEMO_KD               0.0005f
+
+/* ------------------------------------------------------------------------- */
 /* Safety                                                                    */
 /* ------------------------------------------------------------------------- */
 
-/** Independent watchdog, refreshed by the slow loop. Approximate (LSI 30..50 kHz). */
+/** Independent watchdog, refreshed by the slow loop. Approximate (LSI 30..50 kHz).
+ *  Off in Debug builds: the board has no NRST on its programming connector, so
+ *  the ST-LINK has to attach to the running firmware. Its flash loader runs on
+ *  the core (the IWDG debug freeze only works while the core is halted), the
+ *  slow loop no longer reloads the watchdog, and it resets the chip mid-write
+ *  ("Error finishing flash operation"). Release builds keep it on. */
+#ifndef FOC_IWDG_ENABLE
+#ifdef DEBUG
+#define FOC_IWDG_ENABLE           0
+#else
 #define FOC_IWDG_ENABLE           1
+#endif
+#endif
 #define FOC_IWDG_TIMEOUT_MS       100u
 
 #endif /* INC_FOC_CONFIG_H_ */

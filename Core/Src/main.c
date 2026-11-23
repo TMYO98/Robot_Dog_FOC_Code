@@ -52,6 +52,7 @@
 
 /* USER CODE BEGIN PV */
 AS5147P_Handle_t AS5147P_handle_1;
+AS5147P_Position_t pos;
 /* For debugging, watch g_foc_fast (foc_fast.h) in Live Expressions: currents,
  * encoder angle/position, faults and loop timing are all there. */
 /* USER CODE END PV */
@@ -103,8 +104,11 @@ int main(void)
   /* USER CODE BEGIN 2 */
   /* Starts the 20 kHz fast loop and 2 kHz slow loop (both interrupt driven).
    * The bridge stays off until a CAN "enter motor mode" command. */
-  FocControl_Init();
-  CanProto_Init(FocControl_GetCanId());
+//  FocControl_Init();
+  AS5147P_Init(&AS5147P_handle_1, &hspi1, CS1_GPIO_Port, CS1_Pin);
+
+
+//  CanProto_Init(FocControl_GetCanId());
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -114,8 +118,10 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-    CanProto_Poll();
-    FocControl_Background();
+//    CanProto_Poll();
+//    FocControl_Background();
+	  HAL_Delay(1);
+    AS5147P_Test_ReadPosition(&AS5147P_handle_1, &pos);
 
   }
   /* USER CODE END 3 */

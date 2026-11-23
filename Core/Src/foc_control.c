@@ -53,6 +53,40 @@ static FocCommand_t s_cmd;
 static volatile uint32_t s_cmd_age;
 static FocFeedback_t s_fb;
 
+/** Bring-up view: watch g_foc_dbg in Live Expressions to see where the boot /
+ *  calibration / demo stops. Updated every slow step.
+ *    state       0 INIT, 1 IDLE, 2 MOTOR, 3 CALIBRATING, 4 FAULT
+ *    cal_phase   0 SIGN, 1 ALIGN_LO, 2 ALIGN_HI, 3 SWEEP_FWD, 4 SETTLE_1,
+ *                5 SWEEP_BACK, 6 SETTLE_2, 7 SWEEP_FWD_2
+ *    cal_error   FocCalError_t (0 none, 1 no current, 2 current sign,
+ *                3 resistance, 4 no motion, 5 pole pairs, 6 flash)
+ *    demo_phase  0 start, 1 calibrating, 2 wait flash save, 3 running, 4 stopped
+ *    faults      FOC_FAULT_* bits
+ *    ia/ib/ic    phase currents in ADC counts (~372 per A) */
+typedef struct
+{
+  uint8_t state;
+  uint8_t cal_phase;
+  uint8_t cal_error;
+  uint8_t demo_phase;
+  uint8_t faults;
+  uint8_t enc_valid;
+  uint16_t pos_raw;
+  int32_t ia, ib, ic;
+  int32_t vd_mv;
+  float r_ohm;
+  int32_t cal_move;   /* encoder counts moved in the first sweep (expect ~4681 for 7 pp) */
+  float cal_ppf;      /* pole pairs implied by cal_move (expect ~7.0) */
+  float cal_spread_deg; /* max - min of the offset samples, electrical degrees (good: < ~40) */
+  float cal_lag_deg;    /* how far the rotor trailed the field, electrical degrees */
+  uint16_t cal_offset;  /* resulting electrical offset (0..65535 = 0..360 deg) */
+  int32_t sign_ia, sign_ib, sign_ic;  /* currents (counts) when the sign check decided; expect ia > 0 */
+  uint16_t enc_diaagc;  /* AS5147P DIAAGC at boot: bits 0-7 AGC, 8 LF, 9 COF, 10 MAGH, 11 MAGL */
+  uint16_t enc_agc;     /* AGC 0..255: ~128 ideal, 255 = field too weak, 0 = too strong */
+  uint16_t enc_mag;     /* CORDIC magnitude at boot (field strength) */
+} FocDebug_t;
+volatile FocDebug_t g_foc_dbg;
+
 static int32_t s_zero;              /* output zero, motor-direction counts (multi-turn) */
 static int32_t s_prev_pos_raw;
 static float s_vel_counts_s;
@@ -81,6 +115,9 @@ static uint8_t  s_cal_pp;
 static uint16_t s_cal_off_ref;
 static int32_t  s_cal_off_sum;
 static uint32_t s_cal_off_n;
+static int32_t  s_cal_off_min, s_cal_off_max;   /* spread of the samples (diagnostic) */
+static int32_t  s_cal_back_sum;                  /* back-sweep part of s_cal_off_sum */
+static uint32_t s_cal_back_n;
 
 /* ------------------------------------------------------------------------- */
 
@@ -276,6 +313,23 @@ static void enter_idle(void)
 /* ------------------------------------------------------------------------- */
 
 /**
+ * IDLE -> MOTOR: starts from an all-zero command (no torque) with a fresh
+ * timeout, current loop on, encoder angle in use. Only called when calibrated.
+ */
+static void enter_motor(void)
+{
+  const FocCommand_t zero_cmd = {0};
+  s_cmd = zero_cmd;
+  s_cmd_age = 0u;
+  g_foc_fast.id_ref = 0;
+  g_foc_fast.iq_ref = 0;
+  g_foc_fast.angle_override = 0u;
+  FocFast_SetMode(FOC_FAST_MODE_CURRENT);
+  s_state = FOC_STATE_MOTOR;
+  s_state_ticks = 0u;
+}
+
+/**
  * Impedance controller, every slow step in MOTOR state.
  *
  *  1. Command timeout: s_cmd_age counts slow ticks since the last CAN command
@@ -376,8 +430,16 @@ static void cal_sample_offset(void)
   {
     s_cal_off_ref = sample;
   }
-  s_cal_off_sum += (int16_t)(uint16_t)(sample - s_cal_off_ref);
+  const int32_t dv = (int16_t)(uint16_t)(sample - s_cal_off_ref);
+  s_cal_off_sum += dv;
   s_cal_off_n++;
+  if ((s_cal_off_n == 1u) || (dv < s_cal_off_min)) { s_cal_off_min = dv; }
+  if ((s_cal_off_n == 1u) || (dv > s_cal_off_max)) { s_cal_off_max = dv; }
+  if (s_cal_phase == CAL_SWEEP_BACK)
+  {
+    s_cal_back_sum += dv;
+    s_cal_back_n++;
+  }
 }
 
 /**
@@ -389,6 +451,18 @@ static void cal_sample_offset(void)
 static void cal_finish(void)
 {
   const uint16_t offset = (uint16_t)(s_cal_off_ref + (int32_t)(s_cal_off_sum / (int32_t)s_cal_off_n));
+
+  /* Diagnostics: a good calibration has a small spread (the rotor tracked the
+   * field the whole way) and a small, equal lag in both directions. */
+  const uint32_t fwd_n = s_cal_off_n - s_cal_back_n;
+  if ((s_cal_back_n > 0u) && (fwd_n > 0u))
+  {
+    const float back = (float)s_cal_back_sum / (float)s_cal_back_n;
+    const float fwd = (float)(s_cal_off_sum - s_cal_back_sum) / (float)fwd_n;
+    g_foc_dbg.cal_lag_deg = (fwd - back) * 0.5f * (360.0f / 65536.0f);
+  }
+  g_foc_dbg.cal_spread_deg = (float)(s_cal_off_max - s_cal_off_min) * (360.0f / 65536.0f);
+  g_foc_dbg.cal_offset = offset;
 
   FocFast_SetMode(FOC_FAST_MODE_OFF);
   g_foc_fast.angle_override = 0u;
@@ -418,8 +492,9 @@ static void cal_finish(void)
  *
  *  CAL_SIGN      Open-loop vd ramps from 0 to FOC_CAL_MAX_VOLTAGE_V over 1 s at
  *                angle 0, so current should flow into phase A and out of B and
- *                C. Once |ia| reaches half the calibration current, it checks
- *                ia > 0 and ib, ic < 0. A wrong sign (or a dead channel) fails
+ *                C. Once |ia| reaches a quarter of the calibration current, it
+ *                checks ia > 0 (B and C individually are not checked: rotor
+ *                motion can split them unevenly). A wrong sign fails
  *                here, before the closed current loop could run away with the
  *                wrong feedback sign. No current by the end of the ramp means
  *                the motor or sensing is disconnected.
@@ -462,10 +537,18 @@ static void cal_step(void)
       const uint32_t ramp = MS_TICKS(1000);
       g_foc_fast.vd_cmd = (vmax * (int32_t)s_cal_ticks) / (int32_t)ramp;
 
+      /* Decide early (I/4), before the rotor starts to swing: its back-EMF is as
+       * large as the applied voltage on a low-resistance motor and can push B
+       * and C in opposite directions. So only the total current into A is
+       * checked (it is -(ib + ic), since A has the highest duty and is
+       * rebuilt from B and C): a wrong sign makes it negative. */
       const int32_t ia = g_foc_fast.ia;
-      if ((ia > i_cal / 2) || (ia < -i_cal / 2))
+      if ((ia > i_cal / 4) || (ia < -i_cal / 4))
       {
-        if ((ia > 0) && (g_foc_fast.ib < 0) && (g_foc_fast.ic < 0))
+        g_foc_dbg.sign_ia = ia;
+        g_foc_dbg.sign_ib = g_foc_fast.ib;
+        g_foc_dbg.sign_ic = g_foc_fast.ic;
+        if (ia > 0)
         {
           g_foc_fast.id_ref = 0;
           FocFast_SetMode(FOC_FAST_MODE_CURRENT);
@@ -582,6 +665,9 @@ static void cal_step(void)
         break;
       }
       const float ppf = (float)FOC_CAL_ELEC_REVS * (float)ENC_COUNTS_PER_REV / (float)ad;
+      g_foc_dbg.cal_move = d;
+      g_foc_dbg.cal_ppf = ppf;
+#if FOC_CAL_DETECT_POLE_PAIRS
       const uint32_t pp = (uint32_t)(ppf + 0.5f);
       const float err = ppf - (float)pp;
       if ((pp < 1u) || (pp > FOC_CAL_MAX_POLE_PAIRS) || (err > 0.2f) || (err < -0.2f))
@@ -589,10 +675,23 @@ static void cal_step(void)
         cal_fail(FOC_CAL_ERR_POLE_PAIRS);
         break;
       }
+#else
+      /* Pole pairs are known: this sweep only gives the direction. The travel
+       * must still be roughly 2 elec revs / pp, or the rotor isn't following. */
+      const uint32_t pp = FOC_POLE_PAIRS_DEFAULT;
+      const int32_t expect = (int32_t)(FOC_CAL_ELEC_REVS * ENC_COUNTS_PER_REV / FOC_POLE_PAIRS_DEFAULT);
+      if ((ad < expect / 2) || (ad > (expect * 3) / 2))
+      {
+        cal_fail(FOC_CAL_ERR_POLE_PAIRS);
+        break;
+      }
+#endif
       s_cal_dir = (d > 0) ? 1 : -1;
       s_cal_pp = (uint8_t)pp;
       s_cal_off_sum = 0;
       s_cal_off_n = 0u;
+      s_cal_back_sum = 0;
+      s_cal_back_n = 0u;
       cal_next(CAL_SWEEP_BACK);
       break;
     }
@@ -609,6 +708,143 @@ static void cal_step(void)
       break;
   }
 }
+
+/* ------------------------------------------------------------------------- */
+/* Standalone demo                                                           */
+/* ------------------------------------------------------------------------- */
+
+#if FOC_DEMO_ENABLE
+
+typedef enum
+{
+  DEMO_START = 0,     /* wait for IDLE after boot */
+  DEMO_CALIBRATING,   /* calibration running */
+  DEMO_WAIT_SAVE,     /* let the main loop write the calibration to flash (bridge off) */
+  DEMO_RUNNING,       /* back-and-forth position moves */
+  DEMO_STOPPED        /* fault or exit: stays off until reboot */
+} DemoPhase_t;
+
+#define DEMO_TARGET_RAD    (FOC_DEMO_TURNS * TWO_PI_F)
+#define DEMO_SPEED_RAD_S   (FOC_DEMO_SPEED_TURNS_S * TWO_PI_F)
+
+static uint8_t  s_demo_phase = DEMO_START;
+static float    s_demo_p;        /* position setpoint, rad from the start point */
+static int8_t   s_demo_dir;      /* direction of the current leg, +1 / -1 */
+static uint32_t s_demo_pause;    /* slow ticks left in the pause at an end */
+
+/**
+ * Runs every slow step, before the state machine, and drives it the way a CAN
+ * master would:
+ *
+ *  DEMO_START        once the boot sequence reaches IDLE, start calibration
+ *                    (every boot, so the demo never depends on old flash data).
+ *  DEMO_CALIBRATING  wait for it to finish (back to IDLE). If it fails (FAULT),
+ *                    stop.
+ *  DEMO_WAIT_SAVE    wait until the main loop has written the calibration to
+ *                    flash. That stalls the CPU, so it must happen with the
+ *                    bridge off, before motor mode. Then make the current
+ *                    position zero (RAM only) and enter motor mode.
+ *  DEMO_RUNNING      setpoint generator: p_des moves at FOC_DEMO_SPEED_TURNS_S
+ *                    from 0 towards FOC_DEMO_FIRST_DIR * FOC_DEMO_TURNS, pauses,
+ *                    comes back to 0, pauses, and repeats. The command sent to
+ *                    motor_step() is p_des with its velocity as v_des
+ *                    (feed-forward, so kd damps tracking error rather than
+ *                    braking the move), using the demo kp/kd. It is rewritten
+ *                    every step, which also keeps the command timeout from
+ *                    firing. Leaving MOTOR for any reason (fault, CAN exit)
+ *                    stops the demo.
+ */
+static void demo_step(void)
+{
+  switch (s_demo_phase)
+  {
+    case DEMO_START:
+      if (s_state == FOC_STATE_IDLE)
+      {
+        cal_start();
+        s_demo_phase = DEMO_CALIBRATING;
+      }
+      else if (s_state == FOC_STATE_FAULT)
+      {
+        s_demo_phase = DEMO_STOPPED;
+      }
+      break;
+
+    case DEMO_CALIBRATING:
+      if (s_state == FOC_STATE_IDLE)
+      {
+        s_demo_phase = DEMO_WAIT_SAVE;
+      }
+      else if (s_state != FOC_STATE_CALIBRATING)
+      {
+        s_demo_phase = DEMO_STOPPED;
+      }
+      break;
+
+    case DEMO_WAIT_SAVE:
+      if (s_state != FOC_STATE_IDLE)
+      {
+        s_demo_phase = DEMO_STOPPED;
+      }
+      else if (!s_save_pending)
+      {
+        s_zero = (int32_t)s_cfg.enc_dir * g_foc_fast.pos_raw;
+        s_p_out = 0.0f;
+        s_demo_p = 0.0f;
+        s_demo_dir = (FOC_DEMO_FIRST_DIR < 0) ? -1 : 1;
+        s_demo_pause = 0u;
+        enter_motor();
+        s_demo_phase = DEMO_RUNNING;
+      }
+      break;
+
+    case DEMO_RUNNING:
+    {
+      if (s_state != FOC_STATE_MOTOR)
+      {
+        s_demo_phase = DEMO_STOPPED;
+        break;
+      }
+
+      float v_des = 0.0f;
+      if (s_demo_pause > 0u)
+      {
+        s_demo_pause--;
+      }
+      else
+      {
+        v_des = (float)s_demo_dir * DEMO_SPEED_RAD_S;
+        s_demo_p += v_des / (float)FOC_SLOW_HZ;
+
+        /* The far end is FIRST_DIR * TARGET, the near end is 0. */
+        const float far_end = ((FOC_DEMO_FIRST_DIR < 0) ? -1.0f : 1.0f) * DEMO_TARGET_RAD;
+        const float end = (s_demo_dir == ((FOC_DEMO_FIRST_DIR < 0) ? -1 : 1)) ? far_end : 0.0f;
+        const uint8_t reached = (s_demo_dir > 0) ? (s_demo_p >= end) : (s_demo_p <= end);
+        if (reached)
+        {
+          s_demo_p = end;
+          s_demo_dir = (int8_t)-s_demo_dir;
+          s_demo_pause = MS_TICKS(FOC_DEMO_PAUSE_MS);
+          v_des = 0.0f;
+        }
+      }
+
+      s_cmd.p_des = s_demo_p;
+      s_cmd.v_des = v_des;
+      s_cmd.kp = FOC_DEMO_KP;
+      s_cmd.kd = FOC_DEMO_KD;
+      s_cmd.t_ff = 0.0f;
+      s_cmd_age = 0u;
+      break;
+    }
+
+    case DEMO_STOPPED:
+    default:
+      break;
+  }
+}
+
+#endif /* FOC_DEMO_ENABLE */
 
 /* ------------------------------------------------------------------------- */
 /* Slow loop                                                                 */
@@ -679,6 +915,10 @@ void FocControl_SlowStep(void)
     }
   }
 
+#if FOC_DEMO_ENABLE
+  demo_step();
+#endif
+
   switch (s_state)
   {
     case FOC_STATE_INIT:
@@ -708,15 +948,7 @@ void FocControl_SlowStep(void)
       }
       else if (s_req_motor && s_cfg.calibrated)
       {
-        const FocCommand_t zero_cmd = {0};
-        s_cmd = zero_cmd;
-        s_cmd_age = 0u;
-        g_foc_fast.id_ref = 0;
-        g_foc_fast.iq_ref = 0;
-        g_foc_fast.angle_override = 0u;
-        FocFast_SetMode(FOC_FAST_MODE_CURRENT);
-        s_state = FOC_STATE_MOTOR;
-        s_state_ticks = 0u;
+        enter_motor();
       }
       break;
 
@@ -745,6 +977,21 @@ void FocControl_SlowStep(void)
   s_fb.calibrated = s_cfg.calibrated;
   s_fb.faults = (uint8_t)g_foc_fast.faults;
   s_fb.cal_error = s_cal_error;
+
+  g_foc_dbg.state = s_state;
+  g_foc_dbg.cal_phase = s_cal_phase;
+  g_foc_dbg.cal_error = s_cal_error;
+#if FOC_DEMO_ENABLE
+  g_foc_dbg.demo_phase = s_demo_phase;
+#endif
+  g_foc_dbg.faults = (uint8_t)g_foc_fast.faults;
+  g_foc_dbg.enc_valid = g_foc_fast.enc_valid;
+  g_foc_dbg.pos_raw = (uint16_t)g_foc_fast.pos_raw;
+  g_foc_dbg.ia = g_foc_fast.ia;
+  g_foc_dbg.ib = g_foc_fast.ib;
+  g_foc_dbg.ic = g_foc_fast.ic;
+  g_foc_dbg.vd_mv = g_foc_fast.vd;
+  g_foc_dbg.r_ohm = s_cal_r;
 
   g_foc_slow_busy = 0u;
 }
@@ -802,6 +1049,13 @@ void FocControl_Init(void)
   if ((AS5147P_ReadRegister(&AS5147P_handle_1, AS5147P_REG_DIAAGC, &diag) == HAL_OK)
       && AS5147P_DataParityOk(diag) && !AS5147P_ErrorFlag(diag))
   {
+    g_foc_dbg.enc_diaagc = (uint16_t)(diag & 0x3FFFu);
+    g_foc_dbg.enc_agc = (uint16_t)(diag & 0xFFu);
+    uint16_t mag = 0u;
+    if (AS5147P_ReadRegister(&AS5147P_handle_1, AS5147P_REG_MAGN, &mag) == HAL_OK)
+    {
+      g_foc_dbg.enc_mag = (uint16_t)(mag & 0x3FFFu);
+    }
     if (diag & (AS5147P_DIAAGC_MAGH | AS5147P_DIAAGC_MAGL | AS5147P_DIAAGC_COF))
     {
       FocFast_Trip(FOC_FAULT_MAGNET);
