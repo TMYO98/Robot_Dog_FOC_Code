@@ -38,11 +38,38 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+#define ENC_FULL_SPIN  16384u
 #define PWM_ARR        1199      /* TIM1 period: CCR 0..1199 = 0..100 % duty */
 #define PWM_HALF       600       /* 50 % duty = 0 V average on a phase */
 #define VBUS_MV        6000      /* supply voltage in mV */
 #define SQRT3_2_Q15    28378     /* sqrt(3)/2 in Q15 */
 #define OL_V_MAX_MV    500       /* safety clamp on the open-loop voltage */
+#define ENC_DIR       (+1)
+#define POLE_PAIRS    7u
+#define ENC_OFFSET    26406u
+// these are to find the enc_offset
+/*
+ * Offset:
+1. ol_step = 0, set ol_theta = 0 from the debugger, ol_v_mv = 150. The rotor snaps to electrical 0°.
+2. Read enc_angle (call it m).
+3. offset = (uint16_t)(m_dir × 4 × 7), where m_dir = m if the direction is +1, or 16384 − m if it's −1.
+4. Repeat with ol_theta set to 0x40000000 (90°), 0x80000000 (180°) and 0xC0000000 (270°). Subtract 16384,
+32768 and 49152 respectively from each result, then average the four.
+┌──────────────┬──────┬────────┬───────────┬──────────────────┬────────┐
+│      θ       │  m   │ m × 28 │ mod 65536 │       − θ        │ Offset │
+├──────────────┼──────┼────────┼───────────┼──────────────────┼────────┤
+│ 0° (0)       │ 5520 │ 154560 │ 23488     │ − 0              │ 23488  │
+├──────────────┼──────┼────────┼───────────┼──────────────────┼────────┤
+│ 90° (16384)  │ 6132 │ 171696 │ 40624     │ − 16384          │ 24240  │
+├──────────────┼──────┼────────┼───────────┼──────────────────┼────────┤
+│ 180° (32768) │ 6755 │ 189140 │ 58068     │ − 32768          │ 25300  │
+├──────────────┼──────┼────────┼───────────┼──────────────────┼────────┤
+│ 270° (49152) │ 7315 │ 204820 │ 8212      │ − 49152, + 65536 │ 24596  │
+└──────────────┴──────┴────────┴───────────┴──────────────────┴────────┘
+Average = 24406, which is 134.1° electrical. The four values spread about ±900 around the average (±5° electrical),
+mostly from cogging pulling the rotor slightly off each target.
+Averaging over four angles takes most of that out.
+*/
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -54,7 +81,7 @@
 
 /* USER CODE BEGIN PV */
 AS5147P_Handle_t AS5147P_handle_1;
-AS5147P_Position_t pos;
+AS5147P_fast_Position_t pos;
 volatile uint32_t global_ccr = 0;
 volatile uint32_t global_ccr_offset[3] = {0,0,0};
 /* For debugging, watch g_foc_fast (foc_fast.h) in Live Expressions: currents,
@@ -72,6 +99,7 @@ void SystemClock_Config(void);
 volatile int32_t ol_v_mv  = 0;   /* voltage amplitude in mV: start 0, then ~100 */
 volatile int32_t ol_step  = 0;   /* angle step per tick: 214748 = 1 electrical rev/s */
 static  uint32_t ol_theta = 0;   /* angle accumulator, 2^32 = one electrical turn */
+volatile int16_t angle_err = 0;
 /* USER CODE END 0 */
 
 /**
@@ -109,8 +137,11 @@ int main(void)
 //  MX_CAN_Init();
   /* USER CODE BEGIN 2 */
   AS5147P_Init(&AS5147P_handle_1, &hspi1, CS1_GPIO_Port, CS1_Pin);
+
+  AS5147P_FastInit(&AS5147P_handle_1, &pos);
   __HAL_RCC_DBGMCU_CLK_ENABLE();
   DBGMCU->APB2FZ |= DBGMCU_APB2_FZ_DBG_TIM1_STOP; // this needs to be after enabling DBGMCU, if not, ignored
+
   HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_1);
   HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_2);
   HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_3);
@@ -132,7 +163,6 @@ int main(void)
 
     /* USER CODE BEGIN 3 */
 
-    AS5147P_Test_ReadPosition(&AS5147P_handle_1, &pos);
 
   }
   /* USER CODE END 3 */
@@ -182,6 +212,7 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 		return;
 	}
 	CS2_GPIO_Port->BSRR = CS2_Pin;
+	AS5147P_FastStart(&AS5147P_handle_1); // first thing to do is encoder!!
 	ol_theta += (uint32_t)ol_step; // advancing the angle
 	const uint16_t theta = (uint16_t)(ol_theta >> 16); // ditching low bits to make it compatible with table
 	int32_t v = ol_v_mv;
@@ -241,8 +272,6 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
     vb += off;
     vc += off;
 
-
-
     // compare counts, starting from PWM half, then decide what voltage to apply
     int32_t ca = PWM_HALF + (va * (PWM_ARR + 1)) / VBUS_MV;
     int32_t cb = PWM_HALF + (vb * (PWM_ARR + 1)) / VBUS_MV;
@@ -256,6 +285,39 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
     TIM1->CCR2 = (uint32_t)cb;
     TIM1->CCR3 = (uint32_t)cc;
 
+    uint16_t m;
+    if (AS5147P_FastFinish(&AS5147P_handle_1, &m) == AS5147P_FAST_OK && pos.enc_skip == 0)
+    {
+      if (!pos.enc_valid)
+      {
+    	  pos.enc_prev = m;
+    	  pos.pos_raw = m;
+    	  pos.enc_valid = 1;
+      }
+      int32_t d = (int32_t)m - (int32_t)pos.enc_prev;  /* change since last tick */
+      if (d > 8192)
+      {
+    	  d -= 16384; /* crossed 16383 -> 0 */
+      }
+      if (d < -8192)
+      {
+    	  d += 16384; /* crossed 0 -> 16383 */
+      }
+      pos.pos_raw += d;
+      pos.enc_prev = m;
+      pos.enc_angle = m;
+    }
+    else if (pos.enc_skip) // this to clean the first 2 trash responses from init
+    {
+    	pos.enc_skip--;
+    }
+    else {
+    	pos.enc_errors++;
+    }
+
+    const uint32_t m_dir = (ENC_DIR > 0) ? pos.enc_prev : ( ENC_FULL_SPIN - pos.enc_prev);
+    const uint16_t theta_enc = (uint16_t)(m_dir * 4u * POLE_PAIRS - ENC_OFFSET);
+    angle_err = (int16_t)(theta_enc - theta);
     CS2_GPIO_Port->BRR = CS2_Pin;                  /* PB8 low: end of timing pulse */
 }
 /* USER CODE END 4 */

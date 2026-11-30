@@ -70,6 +70,16 @@ typedef struct
   uint8_t error_flag;
 } AS5147P_Position_t;
 
+typedef struct
+{
+  int32_t pos_raw;
+  uint16_t enc_angle;
+  uint16_t enc_prev;
+  uint8_t enc_skip;
+  uint8_t enc_valid;
+  uint32_t enc_errors;
+} AS5147P_fast_Position_t;
+
 /** Simple tester: reads the DAEC-compensated angle and decodes it into pos. */
 HAL_StatusTypeDef AS5147P_Test_ReadPosition(const AS5147P_Handle_t *handle, AS5147P_Position_t *pos);
 
@@ -122,8 +132,10 @@ typedef enum
  * Hands the SPI over to the fast read: enables the peripheral (the HAL leaves
  * SPE off between transfers), drains any stale received word, and parks CS high.
  */
-static inline void AS5147P_FastInit(const AS5147P_Handle_t *h)
+static inline void AS5147P_FastInit(const AS5147P_Handle_t *h, AS5147P_fast_Position_t *pos)
 {
+  pos->enc_skip = 2;
+  pos->enc_errors = 0;
   SPI_TypeDef *const spi = h->hspi->Instance;
   spi->CR1 |= SPI_CR1_SPE;
   while (spi->SR & SPI_SR_RXNE)
