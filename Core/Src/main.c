@@ -200,6 +200,19 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 
     //Inverse Clarke: alpha/beta -> three phase voltages 120 deg apart, 'cause well 3 coils right
     // the sum of the 3 must be zero
+    /*
+    ┌───────┬─────┬────────────────┐
+    │ Angle │ cos │      sin       │
+    ├───────┼─────┼────────────────┤
+    │ 0°    │ 1   │ 0              │
+    ├───────┼─────┼────────────────┤
+    │ 120°  │ −½  │ +√3/2 ≈ +0.866 │
+    ├───────┼─────┼────────────────┤
+    │ 240°  │ −½  │ −√3/2 ≈ −0.866 │
+    └───────┴─────┴────────────────┘
+    this will will ensure the angles are separated 120 degrees
+    */
+
     const int32_t t  = (vbeta * SQRT3_2_Q15) >> 15; // undoes the scalling
     int32_t va = valpha;
     int32_t vb = -valpha / 2 + t;
