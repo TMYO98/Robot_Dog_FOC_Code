@@ -6,7 +6,6 @@
 
 #include "nv_config.h"
 
-#include "foc_config.h"
 #include "main.h"
 
 #include <stddef.h>
@@ -47,11 +46,6 @@ void NvConfig_Defaults(NvConfig_t *cfg)
   cfg->version = NV_VERSION;
   cfg->enc_offset = 0u;
   cfg->enc_dir = 1;
-  cfg->pole_pairs = FOC_POLE_PAIRS_DEFAULT;
-  cfg->calibrated = 0u;
-  cfg->can_id = FOC_CAN_ID_DEFAULT;
-  cfg->zero_counts = 0u;
-  cfg->r_ohm = FOC_MOTOR_R_OHM_DEFAULT;
 }
 
 /**

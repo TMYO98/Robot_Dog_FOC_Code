@@ -28,9 +28,7 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "AS5147P.h"
-#include "can_protocol.h"
-#include "foc_control.h"
-#include "foc_fast.h"
+
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -53,6 +51,8 @@
 /* USER CODE BEGIN PV */
 AS5147P_Handle_t AS5147P_handle_1;
 AS5147P_Position_t pos;
+volatile uint32_t global_ccr = 0;
+volatile uint32_t global_ccr_offset[3] = {0,0,0};
 /* For debugging, watch g_foc_fast (foc_fast.h) in Live Expressions: currents,
  * encoder angle/position, faults and loop timing are all there. */
 /* USER CODE END PV */
@@ -100,12 +100,19 @@ int main(void)
   MX_SPI1_Init();
   MX_ADC_Init();
   MX_TIM1_Init();
-  MX_CAN_Init();
+//  MX_CAN_Init();
   /* USER CODE BEGIN 2 */
-  /* Starts the 20 kHz fast loop and 2 kHz slow loop (both interrupt driven).
-   * The bridge stays off until a CAN "enter motor mode" command. */
-//  FocControl_Init();
   AS5147P_Init(&AS5147P_handle_1, &hspi1, CS1_GPIO_Port, CS1_Pin);
+  __HAL_RCC_DBGMCU_CLK_ENABLE();
+  DBGMCU->APB2FZ |= DBGMCU_APB2_FZ_DBG_TIM1_STOP; // this needs to be after enabling DBGMCU, if not, ignored
+  HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_1);
+  HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_2);
+  HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_3);
+  HAL_TIMEx_PWMN_Start(&htim1, TIM_CHANNEL_1);
+  HAL_TIMEx_PWMN_Start(&htim1, TIM_CHANNEL_2);
+  HAL_TIMEx_PWMN_Start(&htim1, TIM_CHANNEL_3);
+
+
 
 
 //  CanProto_Init(FocControl_GetCanId());
@@ -118,9 +125,9 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-//    CanProto_Poll();
-//    FocControl_Background();
-	  HAL_Delay(1);
+	TIM1->CCR1 = global_ccr + global_ccr_offset[0];
+	TIM1->CCR2 = global_ccr + global_ccr_offset[1];
+	TIM1->CCR3 = global_ccr + global_ccr_offset[2];
     AS5147P_Test_ReadPosition(&AS5147P_handle_1, &pos);
 
   }
@@ -175,7 +182,7 @@ void Error_Handler(void)
 {
   /* USER CODE BEGIN Error_Handler_Debug */
   /* User can add his own implementation to report the HAL error return state */
-  FocFast_EmergencyOff();   /* gates to idle first: never leave the bridge switching */
+//  FocFast_EmergencyOff();   /* gates to idle first: never leave the bridge switching */
   __disable_irq();
   while (1)
   {
